@@ -1,0 +1,13 @@
+# 可执行文件
+hypermark
+hypermark_dbg
+*.exe
+*.o
+
+# 测试生成的文件
+test-*.html
+
+# 临时文件
+*.tmp
+*.log
+.DS_Store
