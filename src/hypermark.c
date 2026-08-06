@@ -65,17 +65,36 @@ void hm_appendf(HM_Context* ctx, const char* format, ...) {
 
 void hm_escape_html(HM_Context* ctx, const char* text) {
     if (!text) return;
-    for (; *text; text++) {
-        switch (*text) {
-            case '<': hm_append(ctx, "&lt;"); break;
-            case '>': hm_append(ctx, "&gt;"); break;
-            case '&': hm_append(ctx, "&amp;"); break;
-            case '"': hm_append(ctx, "&quot;"); break;
-            case '\'': hm_append(ctx, "&#39;"); break;
-            default: {
-                char c[2] = {*text, '\0'};
-                hm_append(ctx, c);
+    
+    while (*text) {
+        const char* safe_start = text;
+        
+        /* 批量处理连续的安全字符 */
+        while (*text && *text != '<' && *text != '>' && *text != '&' && 
+               *text != '"' && *text != '\'') {
+            text++;
+        }
+        
+        /* 输出安全字符块 */
+        if (text > safe_start) {
+            int len = text - safe_start;
+            if (ctx->output_pos + len < ctx->output_size - 1) {
+                memcpy(ctx->output + ctx->output_pos, safe_start, len);
+                ctx->output_pos += len;
+                ctx->output[ctx->output_pos] = '\0';
             }
+        }
+        
+        /* 处理需要转义的字符 */
+        if (*text) {
+            switch (*text) {
+                case '<': hm_append(ctx, "&lt;"); break;
+                case '>': hm_append(ctx, "&gt;"); break;
+                case '&': hm_append(ctx, "&amp;"); break;
+                case '"': hm_append(ctx, "&quot;"); break;
+                case '\'': hm_append(ctx, "&#39;"); break;
+            }
+            text++;
         }
     }
 }
@@ -233,150 +252,203 @@ static void hm_extract_vars(HM_Context* ctx, const char* lines[], int count) {
 void hm_parse_inline(HM_Context* ctx, const char* text) {
     if (!text || !*text) return;
     
-    int len = strlen(text);
-    int i = 0;
+    const char* p = text;
     
-    while (i < len) {
+    while (*p) {
         /* 行内代码 */
-        if (text[i] == '`') {
-            int start = ++i;
-            while (i < len && text[i] != '`') i++;
-            if (i < len) {
+        if (*p == '`') {
+            const char* start = ++p;
+            while (*p && *p != '`') p++;
+            if (*p) {
                 hm_append(ctx, "<code>");
-                char* code = hm_strndup(text + start, i - start);
-                hm_escape_html(ctx, code);
-                free(code);
+                hm_escape_html(ctx, start);
                 hm_append(ctx, "</code>");
-                i++;
+                p++;
                 continue;
             }
         }
         
         /* 行内数学公式 $...$ */
-        if (text[i] == '$' && (i == 0 || text[i - 1] != '\\')) {
-            int start = ++i;
-            while (i < len && text[i] != '$') i++;
-            if (i < len && i > start) {
-                char* math = hm_strndup(text + start, i - start);
-                hm_render_math(ctx, math, 1);
-                free(math);
-                i++;
+        if (*p == '$' && (p == text || *(p - 1) != '\\')) {
+            const char* start = ++p;
+            while (*p && *p != '$') p++;
+            if (*p && p > start) {
+                char math[4096];
+                int len = p - start;
+                if (len < 4096) {
+                    memcpy(math, start, len);
+                    math[len] = '\0';
+                    hm_render_math(ctx, math, 1);
+                }
+                p++;
                 continue;
             }
         }
         
         /* 粗体 **text** */
-        if (text[i] == '*' && text[i + 1] == '*') {
-            int start = i + 2;
-            int j = start;
-            while (j < len - 1 && !(text[j] == '*' && text[j + 1] == '*')) j++;
-            if (j < len - 1) {
+        if (*p == '*' && *(p + 1) == '*') {
+            const char* start = p + 2;
+            const char* end = start;
+            while (*end && !(*end == '*' && *(end + 1) == '*')) end++;
+            if (*end) {
                 hm_append(ctx, "<strong>");
-                char* content = hm_strndup(text + start, j - start);
-                hm_parse_inline(ctx, content);
-                free(content);
+                /* 直接递归处理内容，避免分配 */
+                char content[4096];
+                int len = end - start;
+                if (len < 4096) {
+                    memcpy(content, start, len);
+                    content[len] = '\0';
+                    hm_parse_inline(ctx, content);
+                }
                 hm_append(ctx, "</strong>");
-                i = j + 2;
+                p = end + 2;
                 continue;
             }
         }
         
         /* 斜体 *text* */
-        if (text[i] == '*' && text[i + 1] != '*') {
-            int start = i + 1;
-            int j = start;
-            while (j < len && text[j] != '*') j++;
-            if (j < len && j > start) {
+        if (*p == '*' && *(p + 1) != '*') {
+            const char* start = p + 1;
+            const char* end = start;
+            while (*end && *end != '*') end++;
+            if (*end && end > start) {
                 hm_append(ctx, "<em>");
-                char* content = hm_strndup(text + start, j - start);
-                hm_parse_inline(ctx, content);
-                free(content);
+                char content[4096];
+                int len = end - start;
+                if (len < 4096) {
+                    memcpy(content, start, len);
+                    content[len] = '\0';
+                    hm_parse_inline(ctx, content);
+                }
                 hm_append(ctx, "</em>");
-                i = j + 1;
+                p = end + 1;
                 continue;
             }
         }
         
         /* 删除线 ~~text~~ */
-        if (text[i] == '~' && text[i + 1] == '~') {
-            int start = i + 2;
-            int j = start;
-            while (j < len - 1 && !(text[j] == '~' && text[j + 1] == '~')) j++;
-            if (j < len - 1) {
+        if (*p == '~' && *(p + 1) == '~') {
+            const char* start = p + 2;
+            const char* end = start;
+            while (*end && !(*end == '~' && *(end + 1) == '~')) end++;
+            if (*end) {
                 hm_append(ctx, "<del>");
-                char* content = hm_strndup(text + start, j - start);
-                hm_parse_inline(ctx, content);
-                free(content);
+                char content[4096];
+                int len = end - start;
+                if (len < 4096) {
+                    memcpy(content, start, len);
+                    content[len] = '\0';
+                    hm_parse_inline(ctx, content);
+                }
                 hm_append(ctx, "</del>");
-                i = j + 2;
+                p = end + 2;
                 continue;
             }
         }
         
         /* 高亮 ==text== */
-        if (text[i] == '=' && text[i + 1] == '=') {
-            int start = i + 2;
-            int j = start;
-            while (j < len - 1 && !(text[j] == '=' && text[j + 1] == '=')) j++;
-            if (j < len - 1) {
+        if (*p == '=' && *(p + 1) == '=') {
+            const char* start = p + 2;
+            const char* end = start;
+            while (*end && !(*end == '=' && *(end + 1) == '=')) end++;
+            if (*end) {
                 hm_append(ctx, "<mark>");
-                char* content = hm_strndup(text + start, j - start);
-                hm_parse_inline(ctx, content);
-                free(content);
+                char content[4096];
+                int len = end - start;
+                if (len < 4096) {
+                    memcpy(content, start, len);
+                    content[len] = '\0';
+                    hm_parse_inline(ctx, content);
+                }
                 hm_append(ctx, "</mark>");
-                i = j + 2;
+                p = end + 2;
                 continue;
             }
         }
         
         /* 图片 ![alt](url) */
-        if (text[i] == '!' && text[i + 1] == '[') {
-            int alt_start = i + 2;
-            int j = alt_start;
-            while (j < len && text[j] != ']') j++;
-            if (j < len && text[j + 1] == '(') {
-                char* alt = hm_strndup(text + alt_start, j - alt_start);
-                int url_start = j + 2;
-                int k = url_start;
-                while (k < len && text[k] != ')') k++;
-                char* url = hm_strndup(text + url_start, k - url_start);
+        if (*p == '!' && *(p + 1) == '[') {
+            const char* alt_start = p + 2;
+            const char* alt_end = alt_start;
+            while (*alt_end && *alt_end != ']') alt_end++;
+            if (*alt_end && *(alt_end + 1) == '(') {
+                const char* url_start = alt_end + 2;
+                const char* url_end = url_start;
+                while (*url_end && *url_end != ')') url_end++;
                 
-                hm_appendf(ctx, "<img src=\"%s\" alt=\"%s\" />", url, alt);
+                char alt[1024], url[1024];
+                int alt_len = alt_end - alt_start;
+                int url_len = url_end - url_start;
                 
-                free(alt);
-                free(url);
-                i = k + 1;
+                if (alt_len < 1024 && url_len < 1024) {
+                    memcpy(alt, alt_start, alt_len);
+                    alt[alt_len] = '\0';
+                    memcpy(url, url_start, url_len);
+                    url[url_len] = '\0';
+                    
+                    hm_appendf(ctx, "<img src=\"%s\" alt=\"%s\" />", url, alt);
+                }
+                
+                p = url_end + 1;
                 continue;
             }
         }
         
         /* 链接 [text](url) */
-        if (text[i] == '[') {
-            int text_start = i + 1;
-            int j = text_start;
-            while (j < len && text[j] != ']') j++;
-            if (j < len && text[j + 1] == '(') {
-                char* link_text = hm_strndup(text + text_start, j - text_start);
-                int url_start = j + 2;
-                int k = url_start;
-                while (k < len && text[k] != ')') k++;
-                char* url = hm_strndup(text + url_start, k - url_start);
+        if (*p == '[') {
+            const char* text_start = p + 1;
+            const char* text_end = text_start;
+            while (*text_end && *text_end != ']') text_end++;
+            if (*text_end && *(text_end + 1) == '(') {
+                const char* url_start = text_end + 2;
+                const char* url_end = url_start;
+                while (*url_end && *url_end != ')') url_end++;
                 
-                hm_appendf(ctx, "<a href=\"%s\">", url);
-                hm_parse_inline(ctx, link_text);
-                hm_append(ctx, "</a>");
+                char link_text[1024], url[1024];
+                int text_len = text_end - text_start;
+                int url_len = url_end - url_start;
                 
-                free(link_text);
-                free(url);
-                i = k + 1;
+                if (text_len < 1024 && url_len < 1024) {
+                    memcpy(link_text, text_start, text_len);
+                    link_text[text_len] = '\0';
+                    memcpy(url, url_start, url_len);
+                    url[url_len] = '\0';
+                    
+                    hm_appendf(ctx, "<a href=\"%s\">", url);
+                    hm_parse_inline(ctx, link_text);
+                    hm_append(ctx, "</a>");
+                }
+                
+                p = url_end + 1;
                 continue;
             }
         }
         
-        /* 普通字符 */
-        char c[2] = {text[i], '\0'};
-        hm_escape_html(ctx, c);
-        i++;
+        /* 普通字符 - 批量处理 */
+        {
+            const char* safe_start = p;
+            while (*p && *p != '`' && *p != '$' && *p != '*' && 
+                   *p != '~' && *p != '=' && *p != '!' && *p != '[') {
+                p++;
+            }
+            
+            if (p > safe_start) {
+                char buf[4096];
+                int len = p - safe_start;
+                if (len < 4096) {
+                    memcpy(buf, safe_start, len);
+                    buf[len] = '\0';
+                    hm_escape_html(ctx, buf);
+                }
+            }
+            
+            /* 如果没移动，处理单个字符 */
+            if (p == safe_start) {
+                char c[2] = {*p, '\0'};
+                hm_escape_html(ctx, c);
+                p++;
+            }
+        }
     }
 }
 
@@ -457,47 +529,58 @@ static int hm_is_table_separator(const char* line) {
     return dashes > 0 && pipes > 1;
 }
 
-static void hm_split_table_row(const char* line, char cells[256][1024], int* count) {
+static void hm_split_table_row(const char* line, char*** cells_out, int* count) {
     *count = 0;
+    *cells_out = NULL;
     const char* p = line;
     
     /* 跳过开头的 | */
     if (*p == '|') p++;
     
-    while (*p && *count < 256) {
-        char* cell = cells[*count];
-        int ci = 0;
+    while (*p) {
+        const char* cell_start = p;
+        while (*p && *p != '|') p++;
         
-        while (*p && *p != '|' && ci < 1023) {
-            cell[ci++] = *p;
-            p++;
-        }
+        int ci = p - cell_start;
+        char* cell = (char*)malloc(ci + 1);
+        if (!cell) break;
+        memcpy(cell, cell_start, ci);
         cell[ci] = '\0';
         hm_trim(cell);
         
+        char** new_cells = (char**)realloc(*cells_out, ((*count) + 1) * sizeof(char*));
+        if (!new_cells) { free(cell); break; }
+        *cells_out = new_cells;
+        (*cells_out)[*count] = cell;
         (*count)++;
         
         if (*p == '|') p++;
     }
 }
 
+static void hm_free_cells(char** cells, int count) {
+    for (int i = 0; i < count; i++) free(cells[i]);
+    free(cells);
+}
+
 void hm_parse_table(HM_Context* ctx, const char* lines[], int start, int end) {
-    char header_cells[256][1024];
-    char align_cells[256][1024];
+    char** header_cells = NULL;
+    char** align_cells = NULL;
     int header_count = 0;
     int align_count = 0;
     
     /* 解析表头 */
-    hm_split_table_row(lines[start], header_cells, &header_count);
+    hm_split_table_row(lines[start], &header_cells, &header_count);
     
     /* 解析对齐行 */
-    hm_split_table_row(lines[start + 1], align_cells, &align_count);
+    hm_split_table_row(lines[start + 1], &align_cells, &align_count);
     
     /* 解析对齐方式 */
     char align[256][16];
     for (int i = 0; i < align_count && i < header_count; i++) {
+        int alen = strlen(align_cells[i]);
         int left = (align_cells[i][0] == ':');
-        int right = (align_cells[i][strlen(align_cells[i]) - 1] == ':');
+        int right = (alen > 0 && align_cells[i][alen - 1] == ':');
         if (left && right) strcpy(align[i], "center");
         else if (right) strcpy(align[i], "right");
         else strcpy(align[i], "left");
@@ -517,14 +600,15 @@ void hm_parse_table(HM_Context* ctx, const char* lines[], int start, int end) {
     /* 表体 */
     hm_append(ctx, "<tbody>\n");
     for (int i = start + 2; i <= end; i++) {
-        char cells[256][1024];
+        char** cells = NULL;
         int cell_count = 0;
-        hm_split_table_row(lines[i], cells, &cell_count);
+        hm_split_table_row(lines[i], &cells, &cell_count);
         
         hm_append(ctx, "<tr>\n");
         for (int j = 0; j < cell_count && j < header_count; j++) {
             char cell_content[1024];
-            strcpy(cell_content, cells[j]);
+            strncpy(cell_content, cells[j], 1023);
+            cell_content[1023] = '\0';
             
             /* 检查颜色标记 {color} */
             char color[32] = "";
@@ -559,9 +643,9 @@ void hm_parse_table(HM_Context* ctx, const char* lines[], int start, int end) {
             }
             
             /* 构建样式 */
-            char style[256] = "";
-            if (strlen(align[j]) > 0) {
-                sprintf(style, "text-align:%s", align[j]);
+            char style[512] = "";
+            if (align[j][0] != '\0') {
+                snprintf(style, sizeof(style), "text-align:%.20s", align[j]);
             }
             
             /* 颜色映射 */
@@ -574,12 +658,16 @@ void hm_parse_table(HM_Context* ctx, const char* lines[], int start, int end) {
             else if (strcmp(color, "purple") == 0) strcpy(bg_color, "#f3e5f5");
             else if (strcmp(color, "gray") == 0) strcpy(bg_color, "#f5f5f5");
             
-            if (strlen(bg_color) > 0) {
-                if (strlen(style) > 0) strcat(style, "; ");
-                sprintf(style + strlen(style), "background-color:%s", bg_color);
+            if (bg_color[0] != '\0') {
+                int slen = strlen(style);
+                if (slen > 0) {
+                    snprintf(style + slen, sizeof(style) - slen, "; background-color:%s", bg_color);
+                } else {
+                    snprintf(style, sizeof(style), "background-color:%s", bg_color);
+                }
             }
-            
-            if (strlen(style) > 0) {
+
+            if (style[0] != '\0') {
                 hm_appendf(ctx, "<td style=\"%s\">", style);
             } else {
                 hm_append(ctx, "<td>");
@@ -589,10 +677,15 @@ void hm_parse_table(HM_Context* ctx, const char* lines[], int start, int end) {
             hm_append(ctx, "</td>\n");
         }
         hm_append(ctx, "</tr>\n");
+        hm_free_cells(cells, cell_count);
     }
     hm_append(ctx, "</tbody>\n");
     
     hm_append(ctx, "</table>\n");
+    
+    /* 释放内存 */
+    hm_free_cells(header_cells, header_count);
+    hm_free_cells(align_cells, align_count);
 }
 
 /* ============================================
@@ -756,6 +849,18 @@ void hm_render_chart(HM_Context* ctx, const char* chart_code) {
         hm_appendf(ctx, "<h3 style=\"text-align:center;margin-bottom:10px;\">%s</h3>", title);
     }
     
+    /* 预解析所有系列数据（避免重复解析） */
+    double parsed_series[16][64];
+    int parsed_series_count[16];
+    for (int s = 0; s < series_count; s++) {
+        char sdata[64][128];
+        int scount = hm_split_csv(series_data[s], sdata);
+        parsed_series_count[s] = scount;
+        for (int i = 0; i < scount; i++) {
+            parsed_series[s][i] = hm_parse_number(sdata[i]);
+        }
+    }
+    
     if (strcmp(type, "bar") == 0) {
         /* 柱状图 */
         double max_val = 0;
@@ -765,11 +870,8 @@ void hm_render_chart(HM_Context* ctx, const char* chart_code) {
             }
         } else {
             for (int s = 0; s < series_count; s++) {
-                char sdata[64][128];
-                int scount = hm_split_csv(series_data[s], sdata);
-                for (int i = 0; i < scount; i++) {
-                    double v = hm_parse_number(sdata[i]);
-                    if (v > max_val) max_val = v;
+                for (int i = 0; i < parsed_series_count[s]; i++) {
+                    if (parsed_series[s][i] > max_val) max_val = parsed_series[s][i];
                 }
             }
         }
@@ -824,11 +926,9 @@ void hm_render_chart(HM_Context* ctx, const char* chart_code) {
                 int group_x = padding + group_gap * i;
                 
                 for (int s = 0; s < series_count; s++) {
-                    char sdata[64][128];
-                    int scount = hm_split_csv(series_data[s], sdata);
-                    if (i >= scount) continue;
+                    if (i >= parsed_series_count[s]) continue;
                     
-                    double v = hm_parse_number(sdata[i]);
+                    double v = parsed_series[s][i];
                     int bar_h = (int)(v / max_val * chart_h);
                     int x = group_x + bar_w * s + bar_w / 2;
                     int y = height - padding - bar_h;
@@ -865,11 +965,8 @@ void hm_render_chart(HM_Context* ctx, const char* chart_code) {
             }
         } else {
             for (int s = 0; s < series_count; s++) {
-                char sdata[64][128];
-                int scount = hm_split_csv(series_data[s], sdata);
-                for (int i = 0; i < scount; i++) {
-                    double v = hm_parse_number(sdata[i]);
-                    if (v > max_val) max_val = v;
+                for (int i = 0; i < parsed_series_count[s]; i++) {
+                    if (parsed_series[s][i] > max_val) max_val = parsed_series[s][i];
                 }
             }
         }
@@ -928,13 +1025,10 @@ void hm_render_chart(HM_Context* ctx, const char* chart_code) {
             int step = chart_w / (label_count - 1 > 0 ? label_count - 1 : 1);
             
             for (int s = 0; s < series_count; s++) {
-                char sdata[64][128];
-                int scount = hm_split_csv(series_data[s], sdata);
-                
                 char path[4096] = "";
                 
-                for (int i = 0; i < scount && i < label_count; i++) {
-                    double v = hm_parse_number(sdata[i]);
+                for (int i = 0; i < parsed_series_count[s] && i < label_count; i++) {
+                    double v = parsed_series[s][i];
                     int x = padding + step * i;
                     int y = height - padding - (int)(v / max_val * chart_h);
                     
@@ -1076,10 +1170,39 @@ void hm_parse_chart(HM_Context* ctx, const char* lines[], int start, int end) {
  * 数学公式渲染
  * ============================================ */
 
+/* 符号查找表（按字母序排列，用于二分查找） */
+typedef struct { const char* name; const char* symbol; } hm_symbol_entry;
+static const hm_symbol_entry hm_symbol_table[] = {
+    {"Delta", "Δ"}, {"Gamma", "Γ"}, {"Lambda", "Λ"}, {"Omega", "Ω"},
+    {"Phi", "Φ"}, {"Pi", "Π"}, {"Psi", "Ψ"}, {"Sigma", "Σ"},
+    {"Theta", "Θ"}, {"Xi", "Ξ"}, {"alpha", "α"}, {"approx", "≈"},
+    {"beta", "β"}, {"cdot", "·"}, {"cdots", "⋯"}, {"chi", "χ"},
+    {"delta", "δ"}, {"div", "÷"}, {"dots", "…"}, {"epsilon", "ε"},
+    {"eta", "η"}, {"gamma", "γ"}, {"geq", "≥"}, {"infty", "∞"},
+    {"int", "∫"}, {"iota", "ι"}, {"kappa", "κ"}, {"lambda", "λ"},
+    {"leq", "≤"}, {"lim", "lim"}, {"mu", "μ"}, {"neq", "≠"},
+    {"nu", "ν"}, {"omega", "ω"}, {"phi", "φ"}, {"pi", "π"},
+    {"pm", "±"}, {"prod", "∏"}, {"rho", "ρ"}, {"sigma", "σ"},
+    {"sum", "∑"}, {"tau", "τ"}, {"theta", "θ"}, {"times", "×"},
+    {"to", "→"}, {"upsilon", "υ"}, {"xi", "ξ"}, {"zeta", "ζ"},
+};
+#define HM_SYMBOL_COUNT (sizeof(hm_symbol_table) / sizeof(hm_symbol_table[0]))
+
+static const char* hm_lookup_symbol(const char* cmd) {
+    int lo = 0, hi = (int)HM_SYMBOL_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        int cmp = strcmp(cmd, hm_symbol_table[mid].name);
+        if (cmp == 0) return hm_symbol_table[mid].symbol;
+        if (cmp < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return NULL;
+}
+
 static void hm_replace_symbols(HM_Context* ctx, const char* math) {
     int len = strlen(math);
     int i = 0;
-    
+
     while (i < len) {
         /* 希腊字母和符号 */
         if (math[i] == '\\') {
@@ -1090,66 +1213,11 @@ static void hm_replace_symbols(HM_Context* ctx, const char* math) {
                 cmd[ci++] = math[i++];
             }
             cmd[ci] = '\0';
-            
-            const char* symbol = NULL;
-            
-            /* 希腊字母 */
-            if (strcmp(cmd, "alpha") == 0) symbol = "α";
-            else if (strcmp(cmd, "beta") == 0) symbol = "β";
-            else if (strcmp(cmd, "gamma") == 0) symbol = "γ";
-            else if (strcmp(cmd, "delta") == 0) symbol = "δ";
-            else if (strcmp(cmd, "epsilon") == 0) symbol = "ε";
-            else if (strcmp(cmd, "zeta") == 0) symbol = "ζ";
-            else if (strcmp(cmd, "eta") == 0) symbol = "η";
-            else if (strcmp(cmd, "theta") == 0) symbol = "θ";
-            else if (strcmp(cmd, "iota") == 0) symbol = "ι";
-            else if (strcmp(cmd, "kappa") == 0) symbol = "κ";
-            else if (strcmp(cmd, "lambda") == 0) symbol = "λ";
-            else if (strcmp(cmd, "mu") == 0) symbol = "μ";
-            else if (strcmp(cmd, "nu") == 0) symbol = "ν";
-            else if (strcmp(cmd, "xi") == 0) symbol = "ξ";
-            else if (strcmp(cmd, "pi") == 0) symbol = "π";
-            else if (strcmp(cmd, "rho") == 0) symbol = "ρ";
-            else if (strcmp(cmd, "sigma") == 0) symbol = "σ";
-            else if (strcmp(cmd, "tau") == 0) symbol = "τ";
-            else if (strcmp(cmd, "upsilon") == 0) symbol = "υ";
-            else if (strcmp(cmd, "phi") == 0) symbol = "φ";
-            else if (strcmp(cmd, "chi") == 0) symbol = "χ";
-            else if (strcmp(cmd, "psi") == 0) symbol = "ψ";
-            else if (strcmp(cmd, "omega") == 0) symbol = "ω";
-            
-            /* 大写希腊字母 */
-            else if (strcmp(cmd, "Gamma") == 0) symbol = "Γ";
-            else if (strcmp(cmd, "Delta") == 0) symbol = "Δ";
-            else if (strcmp(cmd, "Theta") == 0) symbol = "Θ";
-            else if (strcmp(cmd, "Lambda") == 0) symbol = "Λ";
-            else if (strcmp(cmd, "Xi") == 0) symbol = "Ξ";
-            else if (strcmp(cmd, "Pi") == 0) symbol = "Π";
-            else if (strcmp(cmd, "Sigma") == 0) symbol = "Σ";
-            else if (strcmp(cmd, "Phi") == 0) symbol = "Φ";
-            else if (strcmp(cmd, "Psi") == 0) symbol = "Ψ";
-            else if (strcmp(cmd, "Omega") == 0) symbol = "Ω";
-            
-            /* 运算符 */
-            else if (strcmp(cmd, "pm") == 0) symbol = "±";
-            else if (strcmp(cmd, "times") == 0) symbol = "×";
-            else if (strcmp(cmd, "div") == 0) symbol = "÷";
-            else if (strcmp(cmd, "cdot") == 0) symbol = "·";
-            else if (strcmp(cmd, "leq") == 0) symbol = "≤";
-            else if (strcmp(cmd, "geq") == 0) symbol = "≥";
-            else if (strcmp(cmd, "neq") == 0) symbol = "≠";
-            else if (strcmp(cmd, "approx") == 0) symbol = "≈";
-            else if (strcmp(cmd, "sum") == 0) symbol = "∑";
-            else if (strcmp(cmd, "prod") == 0) symbol = "∏";
-            else if (strcmp(cmd, "int") == 0) symbol = "∫";
-            else if (strcmp(cmd, "lim") == 0) symbol = "lim";
-            else if (strcmp(cmd, "to") == 0) symbol = "→";
-            else if (strcmp(cmd, "infty") == 0) symbol = "∞";
-            else if (strcmp(cmd, "dots") == 0) symbol = "…";
-            else if (strcmp(cmd, "cdots") == 0) symbol = "⋯";
-            
+
+            const char* symbol = hm_lookup_symbol(cmd);
+
             /* 分数 */
-            else if (strcmp(cmd, "frac") == 0) {
+            if (strcmp(cmd, "frac") == 0) {
                 /* 解析 \frac{a}{b} */
                 /* 跳过第一个 { */
                 while (i < len && math[i] != '{') i++;
@@ -1293,11 +1361,20 @@ void hm_render_math(HM_Context* ctx, const char* math, int inline_mode) {
 
 void hm_parse_math_block(HM_Context* ctx, const char* lines[], int start, int end) {
     char math[HM_MAX_LEN];
+    int math_len = 0;
     math[0] = '\0';
     
     for (int i = start + 1; i < end; i++) {
-        if (strlen(math) > 0) strcat(math, " ");
-        strcat(math, lines[i]);
+        if (math_len > 0 && math_len < HM_MAX_LEN - 1) {
+            math[math_len++] = ' ';
+            math[math_len] = '\0';
+        }
+        int line_len = strlen(lines[i]);
+        if (math_len + line_len < HM_MAX_LEN - 1) {
+            memcpy(math + math_len, lines[i], line_len);
+            math_len += line_len;
+            math[math_len] = '\0';
+        }
     }
     
     hm_render_math(ctx, math, 0);
